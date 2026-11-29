@@ -45,9 +45,10 @@ Device identity information.
 """
 @dataclass(frozen=True, slots=True, kw_only=True)
 class DeviceInfo:
+    name: str
     vendor: str
     model: str
-    serial: str
+    serial_number: str
     driver: str
     firmware: str | None = None
     software: tuple[tuple[str, str], ...] = ()

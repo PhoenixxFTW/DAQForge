@@ -18,4 +18,3 @@ htmlcov/
 build/
 dist/
 *.egg-info/
-docs/architecture-review.md
