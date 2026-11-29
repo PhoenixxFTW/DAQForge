@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "A modular, object-oriented Python framework for data acquisition."
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = ["numpy>=2"]
 
 [project.optional-dependencies]
 dev = ["build", "mypy", "pytest", "ruff"]
