@@ -21,6 +21,7 @@ class EventKind(StrEnum):
     BACKPRESSURE = "backpressure"
     CLOCK_ANCHOR = "clock_anchor"
     TAP_DROPS = "tap_drops"
+    COMMIT = "commit"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

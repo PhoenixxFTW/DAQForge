@@ -52,4 +52,4 @@ class DiscontinuityError(DataLossError):
 
 
 class RecordingError(DAQError):
-    """A recording sink failed."""
+    """A recording could not be written or read."""
