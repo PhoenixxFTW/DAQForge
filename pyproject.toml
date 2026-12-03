@@ -10,8 +10,15 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = ["numpy>=2"]
 
+[project.scripts]
+daqforge = "daqforge.cli.main:main"
+
 [project.optional-dependencies]
-dev = ["build", "mypy", "pytest", "ruff"]
+mcc = [
+  "mcculw>=1.0; sys_platform == 'win32'",
+  "uldaq>=1.2; sys_platform != 'win32'",
+]
+dev = ["build", "mypy", "pytest", "pytest-cov", "ruff"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
