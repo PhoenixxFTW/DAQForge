@@ -16,6 +16,7 @@ from daqforge.core.models import (
 )
 from daqforge.drivers.simulated import Counter, SimulatedDevice
 
+
 # Used as a testing script for the SimulatedDevice class. This givens us a bit more control over testing each functionality while the actual tests stay under /tests/
 def main() -> None:
     # For now, we stick with a range between -10, and 10 volts

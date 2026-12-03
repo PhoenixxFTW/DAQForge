@@ -1,6 +1,7 @@
 from collections.abc import Iterator
 from dataclasses import replace
 from threading import Event, get_ident
+from typing import Any
 
 import numpy as np
 import pytest
@@ -412,7 +413,7 @@ def test_stalled_writer_keeps_exclusive_ownership_until_cleanup(
 )
 def test_invalid_session_options_are_rejected(
     device: SimulatedDevice,
-    kwargs: dict[str, float | int | bool],
+    kwargs: dict[str, Any],
     message: str,
 ) -> None:
     with pytest.raises(InvalidConfigurationError, match=message):

@@ -54,4 +54,6 @@ def test_simulation_connect() -> None:
         device.start()
         assert device.read(1, timeout_s=0.0).first_index == 0
 
-    assert device.state is DeviceState.DISCONNECTED
+    # mypy keeps the narrowed state from inside the with block; the exit changed it
+    final_state: DeviceState = DeviceState(device.state.value)
+    assert final_state is DeviceState.DISCONNECTED
