@@ -16,19 +16,10 @@ from daqforge.core.errors import (
     UnsupportedConfigurationError,
 )
 from daqforge.core.events import EventKind
-from daqforge.core.models import (
-    AnalogInputCapabilities,
-    AnalogInputChannelSpec,
-    ClockSource,
-    DeviceCapabilities,
-    DeviceInfo,
-    InputMode,
-    SamplingKind,
-)
-from daqforge.drivers.simulated import SimulatedDevice
+from daqforge.drivers.simulated import USB1808X_ADVERTISED, SimulatedDevice
 from daqforge.recording import RawRecorder, export_csv, open_recording
 
-from .config_file import VOLTAGE_RANGES, load_config
+from .config_file import load_config
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -184,28 +175,4 @@ def _export(path: Path, *, out: Path | None) -> Path:
 
 
 def _simulator(serial: str) -> SimulatedDevice:
-    info = DeviceInfo(
-        name="DAQForge simulator",
-        vendor="DAQForge",
-        model="simulated",
-        serial_number=serial,
-        driver="simulated",
-    )
-    capabilities = DeviceCapabilities(
-        analog_input=AnalogInputCapabilities(
-            channels=tuple(
-                AnalogInputChannelSpec(
-                    id=f"ai{column}", input_modes=frozenset(InputMode)
-                )
-                for column in range(8)
-            ),
-            ranges=tuple(VOLTAGE_RANGES.values()),
-            resolution_bits=18,
-            sampling=SamplingKind.SIMULTANEOUS,
-            min_scan_rate_hz=0.01,
-            max_scan_rate_hz=200_000.0,
-            max_aggregate_rate_hz=None,
-            clock_sources=frozenset({ClockSource.INTERNAL}),
-        )
-    )
-    return SimulatedDevice(info, capabilities)
+    return SimulatedDevice.from_profile(USB1808X_ADVERTISED, serial=serial)

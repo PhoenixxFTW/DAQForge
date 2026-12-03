@@ -1,8 +1,8 @@
 """An unpaced analog-input device for development and tests."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from math import isfinite
+from math import isfinite, tau
 from time import perf_counter_ns
 from typing import Protocol, Self
 
@@ -10,13 +10,25 @@ import numpy as np
 from numpy.typing import NDArray
 
 from daqforge.core.device import DAQDevice
-from daqforge.core.errors import InvalidStateError, UnsupportedConfigurationError
+from daqforge.core.errors import (
+    AcquisitionTimeoutError,
+    DeviceDisconnectedError,
+    InvalidConfigurationError,
+    InvalidStateError,
+    OverrunError,
+    UnsupportedConfigurationError,
+)
 from daqforge.core.models import (
     AcquisitionConfig,
+    AnalogInputCapabilities,
+    AnalogInputChannelSpec,
     ClockSource,
     DeviceCapabilities,
     DeviceInfo,
     DeviceState,
+    InputMode,
+    SamplingKind,
+    VoltageRange,
 )
 from daqforge.core.stream import ChannelInfo, SampleBatch, StreamInfo
 
@@ -35,6 +47,183 @@ class Counter:
         return np.arange(first_index, first_index + n_scans, dtype=np.float64) * self.step_v
 
 
+@dataclass(frozen=True, slots=True)
+class Constant:
+    """Hold a fixed voltage."""
+
+    volts: float
+
+    def samples(self, first_index: int, n_scans: int, scan_rate_hz: float) -> NDArray[np.float64]:
+        return np.full(n_scans, self.volts, dtype=np.float64)
+
+
+@dataclass(frozen=True, slots=True)
+class Sine:
+    """A sine wave evaluated at the nominal time of each scan index."""
+
+    freq_hz: float
+    amplitude_v: float = 1.0
+    offset_v: float = 0.0
+
+    def samples(self, first_index: int, n_scans: int, scan_rate_hz: float) -> NDArray[np.float64]:
+        indices = np.arange(first_index, first_index + n_scans, dtype=np.float64)
+        phase = tau * self.freq_hz * indices / scan_rate_hz
+        return self.offset_v + self.amplitude_v * np.sin(phase)
+
+
+_GOLDEN_GAMMA = np.uint64(0x9E3779B97F4A7C15)
+_MIX_1 = np.uint64(0xBF58476D1CE4E5B9)
+_MIX_2 = np.uint64(0x94D049BB133111EB)
+
+
+def _splitmix64(values: NDArray[np.uint64]) -> NDArray[np.uint64]:
+    # uint64 array arithmetic wraps modulo 2**64, which is what the mixer needs.
+    z = values + _GOLDEN_GAMMA
+    z = (z ^ (z >> np.uint64(30))) * _MIX_1
+    z = (z ^ (z >> np.uint64(27))) * _MIX_2
+    return z ^ (z >> np.uint64(31))
+
+
+@dataclass(frozen=True, slots=True)
+class Noise:
+    """Gaussian noise that depends only on the scan index and the seed.
+
+    Batch size never changes a value, so continuity tests can check every sample.
+    """
+
+    std_v: float = 1.0
+    seed: int = 0
+
+    def samples(self, first_index: int, n_scans: int, scan_rate_hz: float) -> NDArray[np.float64]:
+        indices = np.arange(first_index, first_index + n_scans, dtype=np.uint64)
+        key = _splitmix64(np.array([self.seed], dtype=np.uint64))[0]
+        first = _splitmix64(indices ^ key)
+        second = _splitmix64(first)
+        # Map the top 53 bits to (0, 1] and (0, 1) for a Box-Muller transform.
+        radius_u = ((first >> np.uint64(11)).astype(np.float64) + 1.0) / 2.0**53
+        angle_u = (second >> np.uint64(11)).astype(np.float64) / 2.0**53
+        return self.std_v * np.sqrt(-2.0 * np.log(radius_u)) * np.cos(tau * angle_u)
+
+
+@dataclass(frozen=True, slots=True)
+class OverrunAt:
+    """Raise OverrunError on the first read that reaches scan_index and fault the device."""
+
+    scan_index: int
+
+    def __post_init__(self) -> None:
+        _require_scan_index(self.scan_index)
+
+
+@dataclass(frozen=True, slots=True)
+class DisconnectAt:
+    """Raise DeviceDisconnectedError on the first read that reaches scan_index and fault the device."""
+
+    scan_index: int
+
+    def __post_init__(self) -> None:
+        _require_scan_index(self.scan_index)
+
+
+@dataclass(frozen=True, slots=True)
+class StallAt:
+    """Deliver nothing for `seconds` once a read reaches scan_index.
+
+    The stall uses virtual time: each read raises AcquisitionTimeoutError and uses up its
+    timeout, until the stall is over. The device stays running.
+    """
+
+    scan_index: int
+    seconds: float
+
+    def __post_init__(self) -> None:
+        _require_scan_index(self.scan_index)
+        if not isfinite(self.seconds) or self.seconds <= 0:
+            raise InvalidConfigurationError("Stall seconds must be finite and positive.")
+
+
+@dataclass(frozen=True, slots=True)
+class GapAt:
+    """Silently skip n_scans scans on the first read that reaches scan_index.
+
+    This breaks the device contract on purpose, to test that sessions detect gaps.
+    """
+
+    scan_index: int
+    n_scans: int
+
+    def __post_init__(self) -> None:
+        _require_scan_index(self.scan_index)
+        if self.n_scans < 1:
+            raise InvalidConfigurationError("A gap needs at least one scan.")
+
+
+Fault = OverrunAt | DisconnectAt | StallAt | GapAt
+
+
+def _require_scan_index(scan_index: int) -> None:
+    if scan_index < 0:
+        raise InvalidConfigurationError("scan_index must be nonnegative.")
+
+
+@dataclass(frozen=True, slots=True)
+class SimulatorProfile:
+    """The capabilities a simulated device advertises."""
+
+    name: str
+    capabilities: DeviceCapabilities
+
+
+_VOLTAGE_RANGES = (
+    VoltageRange(-10.0, 10.0),
+    VoltageRange(-5.0, 5.0),
+    VoltageRange(0.0, 10.0),
+    VoltageRange(0.0, 5.0),
+)
+
+# Advertised figures from the design brief. Unverified until the hardware probe (M0) runs.
+USB1808X_ADVERTISED = SimulatorProfile(
+    name="USB1808X_ADVERTISED",
+    capabilities=DeviceCapabilities(
+        analog_input=AnalogInputCapabilities(
+            channels=tuple(
+                AnalogInputChannelSpec(id=f"ai{column}", input_modes=frozenset(InputMode))
+                for column in range(8)
+            ),
+            ranges=_VOLTAGE_RANGES,
+            resolution_bits=18,
+            sampling=SamplingKind.SIMULTANEOUS,
+            min_scan_rate_hz=0.01,
+            max_scan_rate_hz=200_000.0,
+            max_aggregate_rate_hz=None,
+            clock_sources=frozenset({ClockSource.INTERNAL}),
+        )
+    ),
+)
+
+# A multiplexed device whose rate limit is shared by all channels, like the USB-1608GX-2AO.
+MULTIPLEXED_16 = SimulatorProfile(
+    name="MULTIPLEXED_16",
+    capabilities=DeviceCapabilities(
+        analog_input=AnalogInputCapabilities(
+            channels=tuple(
+                AnalogInputChannelSpec(
+                    id=f"ai{column}", input_modes=frozenset({InputMode.SINGLE_ENDED})
+                )
+                for column in range(16)
+            ),
+            ranges=_VOLTAGE_RANGES[:2],
+            resolution_bits=16,
+            sampling=SamplingKind.MULTIPLEXED,
+            min_scan_rate_hz=0.01,
+            max_scan_rate_hz=500_000.0,
+            max_aggregate_rate_hz=500_000.0,
+            clock_sources=frozenset({ClockSource.INTERNAL}),
+        )
+    ),
+)
+
+
 class SimulatedDevice(DAQDevice):
     """Generate scans immediately using the supplied device capabilities."""
 
@@ -44,14 +233,37 @@ class SimulatedDevice(DAQDevice):
         capabilities: DeviceCapabilities,
         *,
         signals: Mapping[str, Signal] | None = None,
+        faults: Sequence[Fault] = (),
     ) -> None:
         self._device_info = device_info
         self._capabilities = capabilities
         self._signals = dict(signals) if signals is not None else {}
+        # Faults trigger in scan order. They re-arm every time the device starts.
+        self._faults = tuple(sorted(faults, key=lambda fault: fault.scan_index))
+        self._pending: list[tuple[int, Fault]] = []
+        self._stall_left: dict[int, float] = {}
         self._default_signal = Counter()
         self._state = DeviceState.DISCONNECTED
         self._stream_info: StreamInfo | None = None
         self._next_index = 0
+
+    @classmethod
+    def from_profile(
+        cls,
+        profile: SimulatorProfile = USB1808X_ADVERTISED,
+        *,
+        serial: str = "SIM-0001",
+        signals: Mapping[str, Signal] | None = None,
+        faults: Sequence[Fault] = (),
+    ) -> Self:
+        info = DeviceInfo(
+            name="DAQForge simulator",
+            vendor="DAQForge",
+            model="simulated",
+            serial_number=serial,
+            driver="simulated",
+        )
+        return cls(info, profile.capabilities, signals=signals, faults=faults)
 
     @property
     def state(self) -> DeviceState:
@@ -127,7 +339,7 @@ class SimulatedDevice(DAQDevice):
             requested_scan_rate_hz=config.scan_rate_hz,
             scan_rate_hz=config.scan_rate_hz,
             sampling=self.capabilities.analog_input.sampling,
-            channel_skew_s=None,
+            channel_skew_s=self._channel_skew(len(config.channels)),
             clock=ClockSource.SIMULATED,
             max_read_scans=65_536,
         )
@@ -135,9 +347,18 @@ class SimulatedDevice(DAQDevice):
         self._state = DeviceState.CONFIGURED
         return stream
 
+    def _channel_skew(self, n_channels: int) -> tuple[float, ...] | None:
+        analog = self.capabilities.analog_input
+        if analog.sampling != SamplingKind.MULTIPLEXED or analog.max_aggregate_rate_hz is None:
+            return None
+        # A multiplexed device converts one channel after another at its aggregate rate.
+        return tuple(column / analog.max_aggregate_rate_hz for column in range(n_channels))
+
     def start(self) -> None:
         self._require_state(DeviceState.CONFIGURED)
         self._next_index = 0
+        self._pending = list(enumerate(self._faults))
+        self._stall_left = {}
         self._state = DeviceState.RUNNING
 
     def read(self, n_scans: int, timeout_s: float) -> SampleBatch:
@@ -148,6 +369,8 @@ class SimulatedDevice(DAQDevice):
             raise ValueError(f"n_scans must be between 1 and {stream.max_read_scans}.")
         if not isfinite(timeout_s) or timeout_s < 0:
             raise ValueError("timeout_s must be finite and nonnegative.")
+
+        self._apply_faults(n_scans, timeout_s)
 
         # Generate the requested number of scans for each channel. The simulator doesn't support timeouts, so we ignore that property.
         # Build a 2D array of shape (n_scans, n_channels) to hold the data. Each column corresponds to a channel in the stream and each row corresponds to a scan
@@ -169,6 +392,29 @@ class SimulatedDevice(DAQDevice):
         )
         self._next_index = batch.next_index
         return batch
+
+    def _apply_faults(self, n_scans: int, timeout_s: float) -> None:
+        """Trigger the faults that this read reaches."""
+        while self._pending:
+            position, fault = self._pending[0]
+            if self._next_index + n_scans <= fault.scan_index:
+                return
+            if isinstance(fault, StallAt):
+                left = self._stall_left.get(position, fault.seconds)
+                if left > timeout_s:
+                    self._stall_left[position] = left - timeout_s
+                    raise AcquisitionTimeoutError(
+                        f"No scans arrived within {timeout_s} s at scan {self._next_index}."
+                    )
+            self._pending.pop(0)
+            if isinstance(fault, OverrunAt | DisconnectAt):
+                self._state = DeviceState.FAULTED
+            if isinstance(fault, OverrunAt):
+                raise OverrunError(f"Simulated overrun at scan {self._next_index}.")
+            if isinstance(fault, DisconnectAt):
+                raise DeviceDisconnectedError(f"Simulated disconnect at scan {self._next_index}.")
+            if isinstance(fault, GapAt):
+                self._next_index += fault.n_scans
 
     def stop(self) -> None:
         self._require_state(DeviceState.RUNNING, DeviceState.CONFIGURED)

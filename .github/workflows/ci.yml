@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    #branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e '.[dev]'
+      - run: python -m ruff check .
+      # The code branches on sys.platform, so check every platform it supports.
+      - run: python -m mypy --platform linux
+      - run: python -m mypy --platform win32
+      - run: python -m mypy --platform darwin
+
+  test:
+    name: test (${{ matrix.os }}, py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
+        python-version: ["3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: python -m pip install -e '.[dev]'
+      - name: Run tests
+        if: ${{ !(matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12') }}
+        run: python -m pytest
+      # One cell enforces the C8 coverage gate for core, acquisition, recording and the simulator.
+      - name: Run tests with the coverage gate
+        if: ${{ matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12' }}
+        run: >
+          python -m pytest
+          --cov=src/daqforge/core --cov=src/daqforge/acquisition
+          --cov=src/daqforge/recording --cov=src/daqforge/drivers
+          --cov-branch --cov-fail-under=90
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install build
+      - run: python -m build
+      - name: Install the wheel into a clean environment and check import isolation (C1)
+        run: |
+          python -m venv "$RUNNER_TEMP/wheel-venv"
+          "$RUNNER_TEMP/wheel-venv/bin/python" -m pip install dist/*.whl
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/wheel-venv/bin/python" - <<'PY'
+          import importlib
+          import pkgutil
+          import sys
+
+          import daqforge
+
+          assert "daqforge.cli" not in sys.modules
+          for module in pkgutil.walk_packages(daqforge.__path__, "daqforge."):
+              if not module.name.endswith(("._mcculw", "._uldaq", ".__main__")):
+                  importlib.import_module(module.name)
+          loaded = [n for n in ("mcculw", "uldaq", "PySide6", "pyqtgraph") if n in sys.modules]
+          assert not loaded, loaded
+          PY
+          "$RUNNER_TEMP/wheel-venv/bin/daqforge" --help
+
+  devcontainer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build the dev container image
+        run: docker build --file .devcontainer/Dockerfile .devcontainer
