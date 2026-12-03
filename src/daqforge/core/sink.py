@@ -23,6 +23,7 @@ class RunInfo:
     metadata: Mapping[str, str] = field(default_factory=dict, hash=False)
 
     def __post_init__(self) -> None:
+        # Make the run metadata an independent, read-only snapshot.
         object.__setattr__(self, "metadata", MappingProxyType(dict(self.metadata)))
 
 
@@ -52,10 +53,14 @@ class Sink(Protocol):
     An open() that raises is responsible for releasing its partial resources.
     """
 
-    def open(self, run: RunInfo) -> None: ...
+    def open(self, run: RunInfo) -> None:
+        """Start a run and get the recording destination ready for data."""
 
-    def write(self, batch: SampleBatch) -> None: ...
+    def write(self, batch: SampleBatch) -> None:
+        """Record the next batch of samples from the run."""
 
-    def write_event(self, event: IntegrityEvent) -> None: ...
+    def write_event(self, event: IntegrityEvent) -> None:
+        """Record an integrity event for this run."""
 
-    def close(self, outcome: RunOutcome) -> None: ...
+    def close(self, outcome: RunOutcome) -> None:
+        """Finish the run and report whether it completed or failed."""

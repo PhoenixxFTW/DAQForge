@@ -3,6 +3,7 @@ from typing import Protocol, Self
 from .models import AcquisitionConfig, DeviceCapabilities, DeviceInfo, DeviceState
 from .stream import SampleBatch, StreamInfo
 
+
 class DAQDevice(Protocol):
     """Synchronous analog input interface for hardware and simulated devices."""
 
@@ -42,7 +43,13 @@ class DAQDevice(Protocol):
         """Return exactly n_scans within timeout_s, or raise a DAQError."""
         ...
 
-    def stop(self) -> None: ...
+    def stop(self) -> None:
+        """Stop a running stream or return immediately when already CONFIGURED.
+
+        An adapter that enters FAULTED needs to try and stop acquisition itself.
+        The caller releases a faulted device with disconnect().
+        """
+        ...
 
     def disconnect(self) -> None: ...
 
