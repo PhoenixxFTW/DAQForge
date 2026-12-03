@@ -12,7 +12,13 @@ from daqforge import (
     MonitorTap,
     VoltageRange,
 )
-from daqforge.core.errors import AcquisitionError, DiscontinuityError, RecordingError
+from daqforge.core.errors import (
+    AcquisitionError,
+    DiscontinuityError,
+    InvalidConfigurationError,
+    InvalidStateError,
+    RecordingError,
+)
 from daqforge.core.events import EventKind
 from daqforge.core.models import (
     AnalogInputCapabilities,
@@ -65,6 +71,14 @@ def device() -> Iterator[SimulatedDevice]:
             )
         )
         yield simulator
+
+@pytest.mark.parametrize("max_batches", [0, -1, 1.5, True])
+def test_monitor_tap_rejects_invalid_batch_limits(max_batches: object) -> None:
+    with pytest.raises(
+        InvalidConfigurationError,
+        match="max_batches must be a positive integer",
+    ):
+        MonitorTap(max_batches=max_batches)  # type: ignore[arg-type]
 
 
 def test_scan_limit_preserves_partial_batch_and_monitor_drops(
@@ -383,3 +397,46 @@ def test_stalled_writer_keeps_exclusive_ownership_until_cleanup(
     assert sink.outcome is not None
     assert sink.outcome.status == RunStatus.FAILED
     assert writer_threads[0] == writer_threads[1] != get_ident()
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"stop_after_scans": 10, "stop_after_s": 1.0}, "Choose either"),
+        ({"stop_after_scans": 0}, "stop_after_scans must be a positive integer"),
+        ({"stop_after_scans": True}, "stop_after_scans must be a positive integer"),
+        ({"stop_after_s": 0.0}, "stop_after_s must be finite and positive"),
+        ({"batch_s": float("inf")}, "batch_s must be finite and positive"),
+        ({"read_timeout_s": -1.0}, "read_timeout_s must be finite and nonnegative"),
+    ],
+)
+def test_invalid_session_options_are_rejected(
+    device: SimulatedDevice,
+    kwargs: dict[str, float | int | bool],
+    message: str,
+) -> None:
+    with pytest.raises(InvalidConfigurationError, match=message):
+        AcquisitionSession(device, [], **kwargs)
+
+
+def test_session_cannot_wait_or_start_twice(device: SimulatedDevice) -> None:
+    session = AcquisitionSession(device, [], stop_after_scans=1)
+
+    with pytest.raises(InvalidStateError, match="Start the acquisition session"):
+        session.wait()
+
+    session.start()
+    with pytest.raises(InvalidStateError, match="only be started once"):
+        session.start()
+
+    assert session.wait(5) is not None
+    session.request_stop()
+
+
+def test_progress_without_sinks_counts_acquired_scans(
+    device: SimulatedDevice,
+) -> None:
+    result = AcquisitionSession(device, [], stop_after_scans=7).run()
+
+    assert result.outcome.status == RunStatus.COMPLETED
+    assert result.outcome.scans == 7
