@@ -29,6 +29,8 @@ class StreamInfo:
     clock: ClockSource
     max_read_scans: int
     dtype: str = "float64"
+    # Minimum read timeout for adapters that deliver scans in packets.
+    min_latency_s: float = 0.0
 
 
 @dataclass(frozen=True, slots=True, kw_only=True, eq=False)
@@ -52,7 +54,7 @@ class SampleBatch:
 
     @property
     def n_scans(self) -> int:
-        return self.data.shape[0]
+        return int(self.data.shape[0])
 
     @property
     def next_index(self) -> int:
