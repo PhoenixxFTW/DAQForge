@@ -1,4 +1,6 @@
+import json
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -6,7 +8,7 @@ import pytest
 
 from daqforge import AcquisitionConfig, AcquisitionSession, ChannelConfig, VoltageRange
 from daqforge.core.errors import RecordingError
-from daqforge.core.events import EventKind
+from daqforge.core.events import EventKind, IntegrityEvent
 from daqforge.core.models import (
     AnalogInputCapabilities,
     AnalogInputChannelSpec,
@@ -259,3 +261,83 @@ def test_failed_metadata_replace_leaves_a_readable_recording(
         assert not recording.complete
         assert recording.n_scans == 3
         assert recording.unverified_bytes == 0
+
+
+def test_raw_recorder_rejects_duplicate_open_and_wrong_batches(
+    tmp_path: Path, run: RunInfo
+) -> None:
+    sink = RawRecorder(tmp_path)
+    sink.open(run)
+    assert sink.path is not None
+
+    with pytest.raises(RecordingError, match="already open"):
+        sink.open(run)
+    with pytest.raises(RecordingError, match="expects a batch starting at scan 0"):
+        sink.write(batch(run, 1, 1))
+
+    wrong_stream = replace(run.stream, device=replace(run.stream.device, name="other"))
+    wrong_batch = replace(batch(run, 0, 1), stream=wrong_stream)
+    with pytest.raises(RecordingError, match="different stream"):
+        sink.write(wrong_batch)
+
+    sink.close(completed(0))
+
+
+def test_raw_recorder_rejects_commit_events_and_completed_scan_mismatch(
+    tmp_path: Path, run: RunInfo
+) -> None:
+    sink = RawRecorder(tmp_path)
+    sink.open(run)
+    sink.write(batch(run, 0, 2))
+
+    commit = IntegrityEvent(
+        kind=EventKind.COMMIT,
+        scan_index=2,
+        host_perf_ns=10,
+        message="test",
+        details={"scans_committed": 2},
+    )
+    with pytest.raises(RecordingError, match="writes its own commit"):
+        sink.write_event(commit)
+
+    with pytest.raises(RecordingError, match="does not match the recorded scans"):
+        sink.close(completed(1))
+    assert sink.path is not None
+
+    with open_recording(sink.path) as recording:
+        assert recording.info.status == RunStatus.IN_PROGRESS
+        assert recording.n_scans == 0
+        assert recording.unverified_bytes == 2 * 2 * 8
+
+
+def test_raw_recorder_operations_after_close_are_rejected(
+    tmp_path: Path, run: RunInfo
+) -> None:
+    sink = RawRecorder(tmp_path)
+    sink.open(run)
+    sink.close(completed(0))
+
+    with pytest.raises(RecordingError, match="closed"):
+        sink.write(batch(run, 0, 1))
+    with pytest.raises(RecordingError, match="closed"):
+        sink.close(completed(0))
+
+
+def test_reader_rejects_unsupported_format_version(
+    tmp_path: Path, run: RunInfo
+) -> None:
+    sink = RawRecorder(tmp_path)
+    sink.open(run)
+    sink.close(completed(0))
+    assert sink.path is not None
+
+    metadata_path = sink.path / "recording.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    metadata["format_version"] = 999
+    metadata_path.write_text(
+        json.dumps(metadata),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(RecordingError, match="Unsupported recording format version"):
+        open_recording(sink.path)
